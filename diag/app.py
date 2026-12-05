@@ -26,6 +26,8 @@ class RoundRequest(BaseModel):
     wait_timeout_ms: int = Field(default=1100, ge=100, le=MAX_TIMEOUT_MS)
     trigger_sample: bool = True
     exclude_audio_ssrcs: list[str] = Field(default_factory=list)
+    # 模拟停报请求丢失：结算时不通知样例端停报，观察周期 SR 走到本轮上限自停。
+    drop_stop_request: bool = False
 
 
 class CodecRequest(BaseModel):
@@ -49,14 +51,22 @@ class DiagService:
         self.finalize_task: asyncio.Task | None = None
         self.last_final: dict | None = None
         self._all_audio_ssrcs: list[int] = []
+        self._bg_tasks: set[asyncio.Task] = set()
 
     async def close(self) -> None:
         if self.finalize_task is not None:
             self.finalize_task.cancel()
+        for task in self._bg_tasks:
+            task.cancel()
         await self.http.aclose()
 
     # ---- 轮次 ---------------------------------------------------------
-    def _start(self, wait_timeout_ms: int, exclude_audio: list[int] | None = None) -> Round:
+    def _start(
+        self,
+        wait_timeout_ms: int,
+        exclude_audio: list[int] | None = None,
+        drop_stop_request: bool = False,
+    ) -> Round:
         if self.finalize_task is not None:
             self.finalize_task.cancel()
         if self.hub.current is not None:
@@ -65,8 +75,11 @@ class DiagService:
             if snap["status"] not in ("measured", "provisional", "undetermined", "voided"):
                 self.hub.current.voided = True
                 self.hub.current.final_status = "voided"
+                # 作废轮同样通知停报；停报按轮次号匹配，不会误伤新一轮。
+                self._notify_stop(self.hub.current)
         excluded = {"audio": list(exclude_audio or []), "video": []}
         round_ = new_round(wait_timeout_ms, excluded_ssrc=excluded)
+        round_.drop_stop_request = drop_stop_request
         self.hub.current = round_
         self.finalize_task = asyncio.create_task(self._finalize_later(round_))
         return round_
@@ -78,12 +91,34 @@ class DiagService:
             snap = round_.finalize()
             self.last_final = snap
             self._remember_ssrcs(round_)
+            self._notify_stop(round_)
             log.info("round %s finalized: %s", round_.round_id, snap["status"])
 
     def _remember_ssrcs(self, round_: Round) -> None:
         ssrc = round_.accepted_ssrc.get("audio")
         if ssrc is not None and ssrc not in self._all_audio_ssrcs:
             self._all_audio_ssrcs.append(ssrc)
+
+    # ---- 停报通知（fire-and-forget，结算不等样例端响应） ---------------
+    def _notify_stop(self, round_: Round) -> None:
+        if round_.drop_stop_request:
+            round_.stop_notice = "模拟停报丢失：未通知样例端，周期 SR 走到本轮等待上限自停"
+            log.info("round %s: 模拟停报请求丢失，跳过停报通知", round_.round_id)
+            return
+        if not self.sample_url:
+            round_.stop_notice = "未配置样例端，无法发送停报通知"
+            return
+        round_.stop_notice = "停报通知已发出（不等样例端响应）"
+        task = asyncio.create_task(self._send_stop(round_))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _send_stop(self, round_: Round) -> None:
+        try:
+            await self.call_sample("POST", "/api/stop-sr", {"round_id": round_.round_id})
+        except HTTPException as exc:
+            round_.stop_notice = f"停报通知发送失败：{exc.detail}"
+            log.warning("round %s 停报通知失败: %s", round_.round_id, exc.detail)
 
     # ---- HTTP -> 样例端 ----------------------------------------------
     async def call_sample(self, method: str, path: str, json: dict | None = None) -> dict:
@@ -98,10 +133,14 @@ class DiagService:
 
     async def start_round(self, req: RoundRequest) -> dict:
         exclude = [_parse_ssrc(s) for s in req.exclude_audio_ssrcs]
-        round_ = self._start(req.wait_timeout_ms, exclude)
+        round_ = self._start(req.wait_timeout_ms, exclude, req.drop_stop_request)
         if req.trigger_sample:
             try:
-                trig = await self.call_sample("POST", "/api/trigger")
+                trig = await self.call_sample(
+                    "POST",
+                    "/api/trigger",
+                    {"round_id": round_.round_id, "wait_timeout_ms": req.wait_timeout_ms},
+                )
                 round_.trigger = trig
             except HTTPException as exc:
                 round_.trigger = {"started": False}
@@ -127,7 +166,11 @@ class DiagService:
                 candidates.append(_parse_ssrc(switch["old_ssrc"]))
             exclude = list(dict.fromkeys(candidates))
             round_ = self._start(req.wait_timeout_ms, exclude)
-            trig = await self.call_sample("POST", "/api/trigger")
+            trig = await self.call_sample(
+                "POST",
+                "/api/trigger",
+                {"round_id": round_.round_id, "wait_timeout_ms": req.wait_timeout_ms},
+            )
             round_.trigger = trig
             result["round"] = round_.snapshot()
         return result
@@ -204,6 +247,7 @@ def build_app() -> FastAPI:
             snap = round_.finalize()
             service.last_final = snap
             service._remember_ssrcs(round_)
+            service._notify_stop(round_)
         return service.state()
 
     @app.post("/api/codec")

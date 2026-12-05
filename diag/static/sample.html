@@ -57,8 +57,17 @@ const json = (o) => ({ method: "POST", headers: {"content-type":"application/jso
 async function refresh() {
   const s = await (await fetch("/api/state")).json();
   const lines = Object.entries(s.tracks).map(([t, v]) =>
-    `${t}: SSRC ${v.ssrc_hex} · ${v.codec} · 发出时差 ${v.send_skew_ms}ms · 链路 ${v.link_delay_ms}ms · SR ${v.rtcp_delay_ms}ms`);
-  $("state").innerHTML = lines.join("<br>") +
+    `${t}: SSRC ${v.ssrc_hex} · ${v.codec} · 发出时差 ${v.send_skew_ms}ms · 链路 ${v.link_delay_ms}ms · SR ${v.rtcp_delay_ms}ms · SR 周期 ${v.sr_period_ms}ms`);
+  const reasonMap = { stop_request: "收到停报通知", timeout_cap: "到达本轮等待上限自停",
+                      superseded: "被新一轮取代", shutdown: "服务停止" };
+  let srLine = "周期 SR：空闲（等待打板请求）";
+  if (s.sr_round) {
+    srLine = `周期 SR 发报中：第 ${s.sr_round.round_id} 轮 · 实发 音频 ${s.sr_round.sent.audio} / 视频 ${s.sr_round.sent.video} · 剩余约 ${Math.round(s.sr_round.remaining_ms)}ms`;
+  } else if (s.last_sr_round) {
+    const l = s.last_sr_round;
+    srLine = `周期 SR 已停：第 ${l.round_id} 轮 · 实发 音频 ${l.sent.audio} / 视频 ${l.sent.video} · ${reasonMap[l.stop_reason] || l.stop_reason}`;
+  }
+  $("state").innerHTML = lines.join("<br>") + "<br>" + srLine +
     (s.ghost_ssrcs.audio.length ? `<br><span style="color:#ff6b6b">旧源迟到中：${s.ghost_ssrcs.audio.join(", ")}</span>` : "");
 }
 

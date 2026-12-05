@@ -72,6 +72,7 @@
     <button class="primary" id="btn-round">发起打板测量</button>
     <button id="btn-finalize">立即结算本轮</button>
     <button id="btn-refresh">刷新状态</button>
+    <label><input type="checkbox" id="drop-stop"> 模拟停报请求丢失</label>
     <label>音频编码器
       <select id="codec">
         <option value="opus">Opus</option>
@@ -172,6 +173,9 @@ function render(state) {
   if (state.missing_tracks && state.missing_tracks.length) {
     lines.push(`缺项轨道：${state.missing_tracks.map(t => t === "audio" ? "音频" : "视频").join("、")}`);
   }
+  if (state.stop_notice) {
+    lines.push(`停报通知：${state.stop_notice}`);
+  }
   if (state.rejected_packets) {
     const rejected = Object.entries(state.rejected_packets)
       .filter(([, n]) => n > 0)
@@ -194,8 +198,20 @@ async function poll() {
       try {
         const sample = await api("/api/sample");
         const rows = Object.entries(sample.tracks || {}).map(([name, t]) =>
-          `<div class="sub">${name}: SSRC ${t.ssrc_hex} · ${t.codec} · 发出时差 ${t.send_skew_ms}ms · 链路 ${t.link_delay_ms}ms · SR 延迟 ${t.rtcp_delay_ms}ms</div>`).join("");
-        $("sample-tracks").innerHTML = rows + (sample.ghost_ssrcs?.audio?.length ?
+          `<div class="sub">${name}: SSRC ${t.ssrc_hex} · ${t.codec} · 发出时差 ${t.send_skew_ms}ms · 链路 ${t.link_delay_ms}ms · SR 延迟 ${t.rtcp_delay_ms}ms · SR 周期 ${t.sr_period_ms}ms</div>`).join("");
+        const reasonMap = { stop_request: "收到停报通知", timeout_cap: "到达本轮等待上限自停",
+                            superseded: "被新一轮取代", shutdown: "服务停止" };
+        let srLine = "";
+        if (sample.sr_round) {
+          const sr = sample.sr_round;
+          srLine = `<div class="sub">周期 SR 实发：音频 ${sr.sent.audio} / 视频 ${sr.sent.video}` +
+                   ` · 第 ${sr.round_id} 轮发报中，剩余约 ${Math.round(sr.remaining_ms)} ms</div>`;
+        } else if (sample.last_sr_round) {
+          const last = sample.last_sr_round;
+          srLine = `<div class="sub">周期 SR 实发：音频 ${last.sent.audio} / 视频 ${last.sent.video}` +
+                   ` · 第 ${last.round_id} 轮已停（${reasonMap[last.stop_reason] || last.stop_reason}）</div>`;
+        }
+        $("sample-tracks").innerHTML = rows + srLine + (sample.ghost_ssrcs?.audio?.length ?
           `<div class="issues">旧源仍在迟到：${sample.ghost_ssrcs.audio.join(", ")}</div>` : "");
       } catch (e) {
         $("sample-tracks").innerHTML = `<div class="issues">样例端不可达：${e.message}</div>`;
@@ -213,7 +229,8 @@ $("btn-round").addEventListener("click", async () => {
   try {
     await api("/api/rounds", {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ wait_timeout_ms: timeout, trigger_sample: true, exclude_audio_ssrcs }),
+      body: JSON.stringify({ wait_timeout_ms: timeout, trigger_sample: true, exclude_audio_ssrcs,
+                             drop_stop_request: $("drop-stop").checked }),
     });
     poll();
   } catch (e) { $("note").textContent = "发起失败：" + e.message; }

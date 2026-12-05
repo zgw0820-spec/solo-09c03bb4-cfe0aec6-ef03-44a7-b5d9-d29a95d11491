@@ -206,6 +206,10 @@ class Round:
     finalized: bool = False
     final_status: str | None = None
     voided: bool = False
+    # 模拟停报请求丢失：结算时不通知样例端停报，周期 SR 走到本轮上限自停。
+    drop_stop_request: bool = False
+    # 停报通知的落实情况（fire-and-forget，仅作展示）。
+    stop_notice: str | None = None
     # 被 SSRC 规则拒绝的包/报告数（旧源迟到、同轮第二个源等）。
     rejected: dict[str, int] = field(default_factory=lambda: {t: 0 for t in TRACKS})
     rejected_ssrc: dict[str, dict[int, int]] = field(
@@ -290,6 +294,8 @@ class Round:
             "deadline_monotonic_ns": self.deadline_ns,
             "trigger": self.trigger,
             "trigger_error": self.trigger_error,
+            "drop_stop_request": self.drop_stop_request,
+            "stop_notice": self.stop_notice,
             "accepted_ssrc": {
                 t: (None if s is None else f"0x{s:08X}")
                 for t, s in self.accepted_ssrc.items()

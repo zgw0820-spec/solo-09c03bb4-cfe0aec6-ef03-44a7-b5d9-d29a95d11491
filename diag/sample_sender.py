@@ -10,15 +10,25 @@ SR 的 NTP 字段写真实发送时刻，RTP 时间戳与该时刻对应；因�
 到达、不污染 NTP 值。调用方据此区分：
     send_diff  = 发出时差（源自发送端）
     offset     = 到达时差 - 发送时差（源自传输途中）
+
+周期 SR 按轮发报
+----------------
+SR 不再常驻发送：收到打板请求（trigger，携带 round_id 与本轮
+wait_timeout_ms）才为该轮启动两路周期 SR；诊断端结算后通知停报
+（POST /api/stop-sr，按 round_id 匹配，旧轮迟到的停报直接忽略）即停。
+停报请求丢失时，从收到打板请求起周期发报最多持续本轮 wait_timeout_ms，
+随后自行停止。已调度离场的报文不受停报影响，仍会迟到到达。
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import random
 import time
-from dataclasses import dataclass
+import uuid
+from dataclasses import dataclass, field
 
 from diag.protocol import (
     RTP_CLOCK,
@@ -29,6 +39,8 @@ from diag.protocol import (
 )
 
 CODEC_PAYLOAD_TYPE = {"opus": 96, "aac": 97, "pcmu": 98}
+# 打板请求未带等待时长时的兜底（与诊断端默认一致）。
+DEFAULT_SR_WAIT_TIMEOUT_MS = 1100
 
 
 def wall_ms() -> float:
@@ -46,6 +58,36 @@ class TrackConfig:
     link_delay_ms: float
     rtcp_delay_ms: float
     sr_period_ms: int = 500
+
+
+@dataclass
+class SrRound:
+    """一轮打板对应的周期 SR 发报状态。
+
+    sent 只统计周期循环发出的 SR（按轨道），不含打板前补发的一次性 SR；
+    停报后计数冻结，可通过 /api/state 观察"实发计数"。
+    """
+
+    round_id: str
+    wait_timeout_ms: int
+    started_mono: float = field(default_factory=time.monotonic)
+    sent: dict[str, int] = field(default_factory=lambda: {t: 0 for t in TRACKS})
+    task: asyncio.Task | None = None
+    finished: bool = False
+    stop_reason: str | None = None  # stop_request | timeout_cap | superseded | shutdown
+
+    @property
+    def deadline_mono(self) -> float:
+        return self.started_mono + self.wait_timeout_ms / 1000.0
+
+    def snapshot(self) -> dict:
+        return {
+            "round_id": self.round_id,
+            "wait_timeout_ms": self.wait_timeout_ms,
+            "sent": dict(self.sent),
+            "stop_reason": self.stop_reason,
+            "elapsed_ms": round(max(0.0, time.monotonic() - self.started_mono) * 1000, 1),
+        }
 
 
 class TrackSender:
@@ -155,7 +197,8 @@ class SampleService:
         self.emitters: dict[str, UdpEmitter] = {}
         self.ghosts: list[GhostSource] = []
         self.sends_per_trigger = sends_per_trigger
-        self._sr_tasks: list[asyncio.Task] = []
+        self.sr_round: SrRound | None = None
+        self.last_sr_round: dict | None = None
         self._trigger_lock = asyncio.Lock()
         self.switch_log: list[dict] = []
 
@@ -166,26 +209,80 @@ class SampleService:
             await emitter.start()
             self.senders[track] = sender
             self.emitters[track] = emitter
-            self._sr_tasks.append(asyncio.create_task(self._sr_loop(track)))
 
     async def stop(self) -> None:
-        for task in self._sr_tasks:
-            task.cancel()
+        sr = self.sr_round
+        if sr is not None:
+            self._finish_sr_round(sr, "shutdown")
+            if sr.task is not None:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await sr.task
         for ghost in self.ghosts:
             ghost.emitter.close()
         for emitter in self.emitters.values():
             emitter.close()
 
-    async def _sr_loop(self, track: str) -> None:
-        period = self.config[track].sr_period_ms / 1000.0
-        while True:
+    # ---- 按轮周期 SR ---------------------------------------------------
+    def _start_sr_round(self, round_id: str, wait_timeout_ms: int) -> SrRound:
+        """为本轮启动两路周期 SR；上一轮回路若仍在运行则被取代。"""
+        if self.sr_round is not None:
+            self._finish_sr_round(self.sr_round, "superseded")
+        sr = SrRound(round_id=round_id, wait_timeout_ms=wait_timeout_ms)
+        self.sr_round = sr
+        sr.task = asyncio.create_task(self._run_sr_round(sr))
+        return sr
+
+    async def _run_sr_round(self, sr: SrRound) -> None:
+        try:
+            await asyncio.gather(*(self._sr_track_loop(sr, t) for t in TRACKS))
+        finally:
+            # 自然到点 -> timeout_cap；被停报/取代时此处为幂等空操作。
+            self._finish_sr_round(sr, "timeout_cap")
+
+    async def _sr_track_loop(self, sr: SrRound, track: str) -> None:
+        period = max(0.02, self.config[track].sr_period_ms / 1000.0)
+        while time.monotonic() < sr.deadline_mono:
             self.emitters[track].send_sr()
+            sr.sent[track] += 1
             for ghost in self.ghosts:
                 if ghost.sender.cfg.track == track:
                     ghost.emitter.send_sr(ghost.extra_delay_ms)
             await asyncio.sleep(period)
 
+    def _finish_sr_round(self, sr: SrRound, reason: str) -> None:
+        """结束一轮周期 SR（幂等）。已调度离场的报文不受影响，仍会迟到。"""
+        if sr.finished:
+            return
+        sr.finished = True
+        sr.stop_reason = reason
+        if self.sr_round is sr:
+            self.sr_round = None
+        self.last_sr_round = sr.snapshot()
+        if reason != "timeout_cap" and sr.task is not None and not sr.task.done():
+            sr.task.cancel()
+
+    def stop_sr(self, round_id: str) -> dict:
+        """诊断端结算后请求停报；只认当前轮的 round_id，旧轮迟到停报忽略。"""
+        sr = self.sr_round
+        if sr is None:
+            return {"stopped": False, "reason": "当前没有进行中的周期发报轮次"}
+        if sr.round_id != round_id:
+            return {
+                "stopped": False,
+                "reason": "轮次不匹配，已忽略（迟到的旧轮停报）",
+                "current_round_id": sr.round_id,
+            }
+        self._finish_sr_round(sr, "stop_request")
+        return {"stopped": True, "round_id": round_id, "sent": dict(sr.sent)}
+
     def describe(self) -> dict:
+        sr = self.sr_round
+        sr_info = None
+        if sr is not None:
+            sr_info = sr.snapshot()
+            sr_info["remaining_ms"] = round(
+                max(0.0, sr.deadline_mono - time.monotonic()) * 1000, 1
+            )
         return {
             "tracks": {
                 t: {
@@ -207,6 +304,8 @@ class SampleService:
                 for t in TRACKS
             },
             "sends_per_trigger": self.sends_per_trigger,
+            "sr_round": sr_info,
+            "last_sr_round": self.last_sr_round,
             "recent_switches": self.switch_log[-5:],
         }
 
@@ -260,11 +359,26 @@ class SampleService:
         self.switch_log.append(entry)
         return {"ok": True, **entry}
 
-    async def trigger(self) -> dict:
+    async def trigger(self, round_id: str | None = None,
+                      wait_timeout_ms: int | None = None) -> dict:
+        """打板：为本轮启动周期 SR，并发一组 marker 包。
+
+        round_id 由诊断端分配，用于结算时按轮停报；缺省时本地生成。
+        周期 SR 从收到本请求起最多持续 wait_timeout_ms（停报丢失的兜底）。
+        """
         if self._trigger_lock.locked():
             return {"started": False, "reason": "上一轮打板仍在发送"}
+        sr = self._start_sr_round(
+            round_id or uuid.uuid4().hex[:12],
+            wait_timeout_ms or DEFAULT_SR_WAIT_TIMEOUT_MS,
+        )
         asyncio.create_task(self._run_trigger())
-        return {"started": True, "sends": self.sends_per_trigger}
+        return {
+            "started": True,
+            "sends": self.sends_per_trigger,
+            "round_id": sr.round_id,
+            "sr_wait_timeout_ms": sr.wait_timeout_ms,
+        }
 
     async def _run_trigger(self) -> None:
         async with self._trigger_lock:

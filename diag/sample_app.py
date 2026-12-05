@@ -1,4 +1,4 @@
-"""样例媒体端 HTTP 控制面：打板触发、延迟参数、编码器切换。"""
+"""样例媒体端 HTTP 控制面：打板触发、停报、延迟参数、编码器切换。"""
 
 from __future__ import annotations
 
@@ -17,6 +17,18 @@ class DelayUpdate(BaseModel):
     send_skew_ms: float | None = Field(default=None, ge=0, le=5000)
     link_delay_ms: float | None = Field(default=None, ge=0, le=5000)
     rtcp_delay_ms: float | None = Field(default=None, ge=0, le=5000)
+    sr_period_ms: int | None = Field(default=None, ge=50, le=60000)
+
+
+class TriggerRequest(BaseModel):
+    # 诊断端按轮发起打板：round_id 用于结算时按轮停报，
+    # wait_timeout_ms 是停报请求丢失时周期发报的最长持续时间。
+    round_id: str | None = Field(default=None, max_length=64)
+    wait_timeout_ms: int = Field(default=1100, ge=100, le=60000)
+
+
+class StopSrRequest(BaseModel):
+    round_id: str = Field(min_length=1, max_length=64)
 
 
 class CodecSwitch(BaseModel):
@@ -44,8 +56,13 @@ def build_app() -> FastAPI:
         return service.describe()
 
     @app.post("/api/trigger")
-    async def trigger() -> dict:
-        return await service.trigger()
+    async def trigger(body: TriggerRequest | None = None) -> dict:
+        body = body or TriggerRequest()
+        return await service.trigger(body.round_id, body.wait_timeout_ms)
+
+    @app.post("/api/stop-sr")
+    async def stop_sr(body: StopSrRequest) -> dict:
+        return service.stop_sr(body.round_id)
 
     @app.post("/api/tracks/{track}/delays")
     async def set_delays(track: str, body: DelayUpdate) -> dict:

@@ -27,8 +27,19 @@ print("status      ", s["status"], "-", s["result_note"])
 print("send diff   ", s["send_diff_ms"], "ms")
 print("arrival diff", s["arrival_diff_ms"], "ms")
 print("offset      ", s["offset_ms"], "ms  (arrival - send)")
+print("stop notice ", s.get("stop_notice"))
 for t, v in s["tracks"].items():
     print("  %-5s %s %s/%s reports=%s bracketing=%s" % (
         t, v["ssrc_hex"], v["quality"], v["method"],
         v["reports_collected"], v["bracketing_reports"]))
+'
+curl -sS http://127.0.0.1:8100/api/state | "$PY" -c '
+import json,sys
+s=json.load(sys.stdin)
+sr, last = s.get("sr_round"), s.get("last_sr_round")
+if sr:
+    print("sample SR   ", "发报中", sr["round_id"], "实发", sr["sent"])
+elif last:
+    print("sample SR   ", "已停", last["round_id"], "实发", last["sent"],
+          "原因", last["stop_reason"])
 '
